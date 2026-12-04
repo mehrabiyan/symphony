@@ -23,7 +23,7 @@ moving from managing coding agents to managing work that needs to get done.
 Tell your favorite coding agent to build Symphony in a programming language of your choice:
 
 > Implement Symphony according to the following spec:
-> https://github.com/openai/symphony/blob/main/SPEC.md
+> [https://github.com/openai/symphony/blob/main/SPEC.md](https://github.com/mehrabiyan/symphony/blob/main/SPEC.md)
 
 ### Option 2. Use our experimental reference implementation
 
