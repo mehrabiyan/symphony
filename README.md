@@ -34,6 +34,13 @@ help with the setup:
 > Set up Symphony for my repository based on
 > https://github.com/openai/symphony/blob/main/elixir/README.md
 
+### Option 3. Use the Python implementation
+
+[python/README.md](python/README.md) is a Python implementation of the spec with its extensions:
+any ACP agent (for example OpenCode) besides Codex, GitHub Projects boards where assigning an issue
+starts the work, AI task sizing that picks the model, agent teams that split large issues across
+parallel agents, and a web dashboard.
+
 ---
 
 ## License

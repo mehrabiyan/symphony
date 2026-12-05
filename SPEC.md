@@ -4,6 +4,11 @@ Status: Draft v1 (language-agnostic)
 
 Purpose: Define a service that orchestrates coding agents to get project work done.
 
+Extensions: Appendices A through F define OPTIONAL extension profiles (SSH workers, ACP agents,
+per-issue model selection and AI sizing, agent teams, assignment-driven dispatch with board
+synchronization, and the operator dashboard). An implementation conforms to the core specification
+without them. An implementation that ships one MUST follow that appendix.
+
 ## Normative Language
 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and
@@ -196,6 +201,11 @@ Fields:
   - The orchestrator still applies configured state, label, claim, retry, and concurrency rules.
 - `created_at` (timestamp or null)
 - `updated_at` (timestamp or null)
+- `sub_issues` (list of blocker refs, OPTIONAL extension, default empty)
+  - The issue's child work items, each with `id`, `identifier`, `state`, and OPTIONAL `title`.
+    Used by the agent teams extension (Appendix D).
+- `parent_identifier` (string or null, OPTIONAL extension)
+  - The identifier of the issue this one is a sub-issue of.
 
 #### 4.1.2 Workflow Definition
 
@@ -370,6 +380,9 @@ Note:
 
 - The workflow front matter is extensible. Extensions MAY define additional top-level keys without
   changing the core schema above.
+- Extension keys defined in this document: `server` (Section 13.7), `worker` (Appendix A), `acp`
+  and `agent.runtime` (Appendix B), `acp.sizing` and the `acp.model*` keys (Appendix C), and
+  `acp.team` (Appendix D).
 - Extensions SHOULD document their field schema, defaults, validation rules, and whether changes
   apply dynamically or require restart.
 
@@ -764,6 +777,9 @@ An issue is dispatch-eligible only if all are true:
 - It is not already in `claimed`.
 - Global concurrency slots are available.
 - Per-state concurrency slots are available.
+
+With the agent teams extension (Appendix D), an issue that has a sub-issue in a non-terminal state
+is not dispatch-eligible, and a retry for it releases the claim instead of dispatching.
 
 For refresh and continuation checks, `issue_routable(issue)` means only that adapter-provided
 `dispatchable` is true and all `tracker.required_labels` match. State, claims, and concurrency are
@@ -1228,6 +1244,20 @@ are treated as a set, and each dispatch ID appears at most once.
 The refresh operation returns full normalized snapshots, not only state strings, because label,
 assignment, routing, and provider-specific dispatchability can change while a run is active.
 
+OPTIONAL housekeeping operations (Appendix E). Both default to no-ops, and neither may change
+scheduler behavior when it fails:
+
+3. `sync()`
+   - Called once per poll tick before candidates are fetched.
+   - Lets an adapter bring the tracker into the shape the workflow expects (for example adding
+     assigned issues to a board, or correcting the column of a closed issue).
+   - A failure MUST be logged and surfaced to operators and MUST NOT block that tick's dispatch.
+4. `mark_started(issue)`
+   - Called when a worker starts on an issue, and again for each running issue during
+     reconciliation.
+   - MAY move the issue to an in-progress state and returns the (possibly updated) issue.
+   - MUST be idempotent. A failure MUST NOT fail or stop the run.
+
 ### 11.2 Adapter Responsibilities
 
 Each adapter owns:
@@ -1403,6 +1433,9 @@ SHOULD return:
   - `total_tokens`
   - `seconds_running` (aggregate runtime seconds as of snapshot time, including active sessions)
 - `rate_limits` (latest coding-agent rate limit payload, if available)
+
+Implementations that ship the dashboard extension (Appendix F) add the `board` and `key_events`
+lists and the per-row `role`, `size`, and `model` fields defined there.
 
 RECOMMENDED snapshot error modes:
 
@@ -2237,6 +2270,9 @@ Use the same validation profiles as Section 17:
   exposes the baseline endpoints/error semantics in Section 13.7 if shipped.
 - Provider-native agent tools, when shipped, execute through the app-server session using
   host-side configured adapter auth without passing tracker secrets to the child.
+- ACP agent runtime (Appendix B), per-issue model selection and AI sizing (Appendix C), agent
+  teams (Appendix D), assignment-driven dispatch and board synchronization (Appendix E), and the
+  operator dashboard (Appendix F), each following its appendix when shipped.
 - TODO: Persist retry queue and session metadata across process restarts.
 - TODO: Make observability settings configurable in workflow front matter without prescribing UI
   implementation details.
@@ -2311,3 +2347,289 @@ Extension config:
 - Cleanup and observability:
   - Operators need to know which host owns a run, where its workspace lives, and whether cleanup
     happened on the right machine.
+
+## Appendix B. ACP Agent Runtime (OPTIONAL)
+
+Section 10 describes the agent runner in terms of a Codex-style app-server. This appendix defines
+a second runtime that speaks the Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio), so that any
+ACP-compliant coding agent can do the work. Everything outside the agent session (workspaces,
+hooks, scheduling, retries, reconciliation, observability) is unchanged.
+
+Extension config:
+
+- `agent.runtime` (string, default `codex`)
+  - `codex` selects the Section 10 app-server client. `acp` selects this runtime.
+  - An unknown value MUST fail configuration validation.
+- `acp.command` (string, implementation-defined default)
+  - Launched via `bash -lc` in the workspace directory, like `codex.command`.
+- `acp.permission_policy` (`allow` or `reject`, default `allow`)
+- `acp.turn_timeout_ms`, `acp.read_timeout_ms`, `acp.stall_timeout_ms`
+  - Same meaning as the `codex.*` fields in Section 5.3.6.
+
+### B.1 Session Lifecycle
+
+1. Launch the command with the issue workspace as `cwd`, after the Section 9.5 safety checks.
+2. Send `initialize`. The client MUST NOT advertise file-system or terminal capabilities: the
+   agent works through its own tools inside the workspace.
+3. Send `session/new` with the workspace as `cwd` and the tracker tool server from B.2.
+4. Select the model (Appendix C) when one is configured.
+5. Send one `session/prompt` per turn on the same session. The first turn carries the rendered
+   workflow prompt. Later turns carry the continuation message, so context is kept.
+6. To stop, send `session/cancel`, close stdin, then terminate the process group.
+
+### B.2 Tracker Tools
+
+- Provider-native agent tools (Section 10.5) are offered to the agent as an MCP server over stdio.
+- The server process started by the agent MUST be a relay only. The tools execute inside the
+  Symphony process, so tracker credentials never reach the agent or its children.
+- The relay channel (for example a Unix socket) MUST live outside the workspace with permissions
+  that exclude other users.
+- Tracker secret environment names MUST be removed from the agent's environment, as in
+  Section 15.3.
+
+### B.3 Permission and Client Requests
+
+- `session/request_permission` MUST be answered immediately from `acp.permission_policy`: `allow`
+  selects an allow option, `reject` selects a reject option. Nothing waits for a human.
+- Requests for capabilities that were not advertised (`fs/*`, `terminal/*`) and unknown requests
+  MUST receive a JSON-RPC method-not-found error, and the session continues.
+
+### B.4 Events, Usage, and Errors
+
+- `session/update` notifications (tool calls, plans, message chunks, usage) map to the runtime
+  events of Section 10.4. Any update counts as activity for stall detection.
+- Token usage reported by the agent is accumulated per session for Section 13.5.
+- RECOMMENDED error categories, all retried with the Section 8.4 backoff: `agent_not_found`,
+  `response_timeout`, `auth_required` (the agent has no working provider login),
+  `model_unavailable`, `turn_failed` (including refusals and JSON-RPC errors), `turn_cancelled`,
+  `turn_timeout`, `port_exit`.
+
+### B.5 Safety and Performance Notes
+
+- ACP agents commonly have no sandbox of their own. With `permission_policy: allow` the agent can
+  run any command as the service user. Operators SHOULD run the service as a dedicated,
+  unprivileged user (Section 15.5).
+- Model time dominates a run. Reasoning effort is configured in the agent, not in Symphony.
+  Operators SHOULD check the agent's per-step latency before tuning the orchestrator.
+- A model provider that limits parallel requests turns parallel agents into failed turns and
+  backoff. `agent.max_concurrent_agents` SHOULD stay within what the provider serves.
+
+## Appendix C. Per-Issue Model Selection and AI Sizing (OPTIONAL)
+
+This extension picks the agent model per issue, so small work runs on a cheap model and hard work
+on a strong one, without per-repository setup.
+
+Extension config:
+
+- `acp.model` (string, OPTIONAL): default model id. When unset, the agent's own default applies.
+- `acp.model_rules` (list, default empty): entries `{labels: [...], model: <id>}`. The first rule
+  with any matching label wins.
+- `acp.model_label_prefix` (string, default `model:`): an issue label `<prefix><id>` forces that
+  model. An empty prefix disables the label.
+- `acp.sizing` (map, default off)
+  - `endpoint`: base URL of an OpenAI-compatible chat-completions API.
+  - `api_key`: secret, `$VAR` supported.
+  - `model`: the model that does the sizing. A cheap model is RECOMMENDED.
+  - `models`: map from `small`, `medium`, `large` to agent model ids.
+  - `comment` (boolean, default `true`): post the decision on the issue.
+  - `timeout_ms` (default `60000`), `enabled` (default `true` when the map is present).
+
+### C.1 Selection Order
+
+The model for a run is the first of:
+
+1. the `model:` label on the issue;
+2. the AI sizing decision mapped through `acp.sizing.models`;
+3. the first matching `acp.model_rules` entry;
+4. `acp.model`;
+5. the agent's default.
+
+A model the agent does not offer MUST fail the attempt with `model_unavailable` and SHOULD list
+the available ids. The chosen model and the reason MUST be visible to operators.
+
+### C.2 Sizing Decision
+
+- Before the agent starts, the service sends the issue title, description, labels, and a bounded
+  sample of repository file paths to the sizing model, which answers `small`, `medium`, or `large`
+  with a one-line reason.
+- A `model:` label skips sizing.
+- Decisions MUST be cached per issue, keyed by a hash of the title and description, so retries,
+  continuation runs, and restarts reuse them and an edited issue is sized again.
+- A sizing failure of any kind (transport, timeout, unusable answer) MUST NOT block or fail the
+  run. Selection continues at step 3 of C.1.
+- When `comment` is true and the tracker offers a comment tool, the decision and its reason are
+  posted on the issue once, not again for cached decisions.
+- Splitting large issues is defined in Appendix D and is on by default with it: an issue is
+  excluded only by an explicit opt-out label.
+
+## Appendix D. Agent Teams (OPTIONAL)
+
+A large issue is worked on by several agents in parallel instead of one long run. One agent leads:
+it plans, splits the issue into sub-issues, and integrates the results. The sub-issues are ordinary
+tracker items, so people see and steer the team on the same board.
+
+Extension config:
+
+- `acp.team` (map, default off)
+  - `split_sizes` (list, default `[large]`): AI sizes (Appendix C) that get a team.
+  - `max_subtasks` (integer, default `8`): upper bound given to the lead.
+  - `split_label` (default `split`): forces a team regardless of size.
+  - `no_split_label` (default `no-split`): opts an issue out. It wins over everything else.
+  - `branch_prefix` (default `symphony/`): the branch of an issue is `<branch_prefix><identifier>`.
+  - `enabled` (default `true` when the map is present).
+
+Teams impose no limit on the number of agents or on how long a team works.
+`agent.max_concurrent_agents` bounds parallelism and `agent.max_turns` bounds each run.
+
+### D.1 Roles
+
+Each run has exactly one role, decided when the run starts, first match wins:
+
+1. `integrate`: the issue has sub-issues and every one is in a terminal state.
+2. `subtask`: the issue has a parent.
+3. `plan`: the issue has no sub-issues, does not carry `no_split_label`, and either carries
+   `split_label` or was sized as one of `split_sizes`.
+4. `solo`: everything else. This is the core single-agent run.
+
+The role's instructions are appended to the rendered workflow prompt, so a workflow needs no
+change to use teams. The role MUST appear in runtime events and in the snapshot.
+
+- `plan`: study the repository only as far as planning needs, call the split tool once, and end
+  the turn without implementing. If the work turns out to be small, implement it as `solo`.
+- `subtask`: implement only this sub-issue's scope, build on the work of the sub-issues it depends
+  on, and never split again.
+- `integrate`: merge the sub-issue branches, run the complete test suite, repair what does not fit
+  together, and finish the issue.
+
+### D.2 The Split Tool
+
+Adapters that support teams expose a mutating provider-native tool:
+
+`tracker_create_subtasks { subtasks: [ { key, title, body, depends_on?, labels? } ] }`
+
+- It creates one sub-issue of the session's issue per entry, in a dispatchable state (the first
+  active state), with whatever the adapter needs for dispatch (required labels, assignee, board
+  membership).
+- `depends_on` lists sibling `key` values. The adapter records them as blockers, so Section 8.2
+  holds a dependent sub-issue back until its blockers are terminal.
+- Validation MUST reject, without creating anything: fewer than 2 entries or more than the
+  implementation limit, duplicate keys, unknown dependency keys, and dependency cycles.
+- The tool MUST refuse to split an issue that is itself a sub-issue or already has sub-issues.
+- Each `body` is written for an agent with no other context: goal, scope and what is out of scope,
+  conventions, acceptance criteria, and how to test.
+
+### D.3 Scheduling
+
+- Sub-issues are dispatched like any other issue.
+- While an issue has a sub-issue in a non-terminal state it MUST NOT be dispatched, and its
+  worker's turn loop stops after the turn that created the sub-issues.
+- When the last sub-issue reaches a terminal state the next poll dispatches the parent with the
+  `integrate` role. A cancelled sub-issue counts as finished and delivered nothing. The integrator
+  decides whether its part is still needed.
+- These rules hold across restarts, because they derive from tracker state only.
+
+### D.4 Branches and Delivery (RECOMMENDED workflow contract)
+
+- A sub-issue's workspace starts from its lead's branch, creating that branch from the default
+  branch when it does not exist yet, and merges the branches of the sub-issues it depends on.
+- A sub-issue's change is proposed against the lead's branch, not the default branch.
+- The integrator merges all sub-issue branches and proposes one change for the whole issue against
+  the default branch.
+- Hooks receive the parent identifier, the blocker identifiers, and the sub-issue identifiers of
+  the issue so they can implement this without tracker calls.
+
+## Appendix E. Assignment-Driven Dispatch and Board Synchronization (OPTIONAL)
+
+This profile makes a tracker adapter repository-agnostic: assigning an issue to the service's
+account is the only action needed to start work, in any repository the account can reach. It is
+described for boards whose columns are the workflow state (for example GitHub Projects), using the
+OPTIONAL adapter operations `sync` and `mark_started` from Section 11.1.
+
+Extension config (adapter-owned, under `tracker.provider`):
+
+- `assignee`: an account id, or `me` for the credential's own account. Only issues assigned to it
+  are `dispatchable`. With this profile `tracker.required_labels` is normally empty.
+- `allowed_owners` (list): only repositories of these owners are in scope.
+- `auto_add` (boolean, default `true` when `assignee` is set).
+- `accept_invitations` (boolean, default `true` when `allowed_owners` is set, and invalid without
+  it).
+- `sync_columns` (boolean, default `true`).
+
+### E.1 The Trigger
+
+- Assigning an issue to the configured account makes it eligible. Unassigning makes it
+  non-routable, which stops a running worker through Section 8.5.
+- AI sizing (Appendix C) and teams (Appendix D), when configured, apply to every assigned issue by
+  default. Labels are needed only to opt out or override.
+
+### E.2 Housekeeping (`sync`)
+
+Run once per poll before candidates are fetched:
+
+- `auto_add`: assigned open issues that are in scope and not on the board are added to it in the
+  first active state.
+- `accept_invitations`: pending repository invitations from `allowed_owners` are accepted, at a
+  lower cadence than the poll. Invitations from anyone else MUST be left untouched.
+- `sync_columns`: an issue that is closed but whose card is outside the terminal states is moved
+  to the terminal state that matches how it was closed (completed or not planned). This keeps the
+  board truthful when other automations move a finished card back.
+
+Each step is independent. A failed step is logged and reported to operators, and the rest of the
+tick proceeds.
+
+### E.3 Start of Work (`mark_started`)
+
+- When a worker starts on an issue in the first active state, the adapter moves it to the second
+  (for example `Todo` to `In Progress`).
+- During reconciliation the same check is repeated for every running issue, so a card that another
+  actor pushes back to the first state returns to the in-progress state within one poll.
+- The move is idempotent and its failure never stops the run.
+
+### E.4 Security Requirements
+
+- With assignment as the trigger, anyone who can assign issues in an in-scope repository can make
+  an agent run on the host. Implementations MUST apply `allowed_owners` to every read, to
+  `auto_add`, and to invitation acceptance, and operators SHOULD always set it.
+- `accept_invitations` MUST NOT be enabled without `allowed_owners`.
+
+## Appendix F. Operator Dashboard (OPTIONAL)
+
+A rich web UI is a goal of this specification (Section 2.1). The visual design is
+implementation-defined. This appendix defines what the dashboard shows and the snapshot data it
+relies on, served by the HTTP extension of Section 13.7.
+
+### F.1 Snapshot Additions
+
+`GET /api/v1/state` additionally returns:
+
+- per running row: `role` (Appendix D), `size` and `model` (Appendix C), `parent_identifier`;
+- `board`: one row per active issue seen by the last poll, with `issue_id`, `issue_identifier`,
+  `issue_title`, `issue_url`, `state`, `labels`, `parent_identifier`, `sub_issues`,
+  `sub_issues_done`, and:
+  - `status`: one of `running`, `retrying`, `waiting_for_team`, `blocked`, `skipped`, `queued`;
+  - `why`: a short human-readable reason when the issue is not running (for example which blocker
+    it waits for, or that it is not assigned);
+- `key_events`: recent runtime events without per-tool-call chatter (dispatch, sizing, role,
+  model, results, failures);
+- configuration facts an operator needs: whether sizing and teams are enabled, the configured
+  assignee, and a link to the tracker board when the adapter knows one.
+
+### F.2 Views
+
+A conforming dashboard SHOULD answer these questions without reading logs:
+
+- What is each agent doing now? One entry per running agent with role, size, model, elapsed time,
+  turn, tokens, and latest activity, with a visible warning when an agent has been silent for
+  several minutes.
+- How are teams progressing? Each split issue with its sub-issues and their states.
+- What is waiting, and why? Every active issue that is not running, with the `why` from F.1.
+- What happened? Key events by default, the full event stream on request, with a text filter and
+  a per-issue timeline.
+- Is the service healthy? Capacity in use, time to the next poll, configuration or tracker errors,
+  and a control that triggers `POST /api/v1/refresh`.
+
+### F.3 Constraints
+
+- The dashboard is read-only apart from the refresh trigger.
+- It MUST NOT expose secrets, and inherits the bind and authentication posture of Section 13.7.
+- It SHOULD remain usable without network access to third-party assets (for example web fonts).
